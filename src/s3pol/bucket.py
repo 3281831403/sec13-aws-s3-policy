@@ -73,21 +73,29 @@ def _cidr_contains(network, address):
 
 
 def _principal_match(pattern, principal):
+    # Principal patterns are case-sensitive wildcards: ``*`` matches any
+    # (possibly empty) sequence and ``?`` matches exactly one character.
     if pattern == "*":
         return True
-    return _like(pattern, principal, fold=True)
+    return _like(pattern, principal)
 
 
 def _condition_true(operator, key, pattern, context):
     value = context.get(key)
     if operator == "StringEquals":
+        # Exact string equality, case-sensitive.
         return value is not None and value == pattern
     if operator == "StringLike":
-        return value is not None and _like(pattern.lower(), value.lower())
+        # Wildcard comparison is case-sensitive.
+        return value is not None and _like(pattern, value)
     if operator == "Bool":
-        return (value or "false").lower() == pattern.lower()
+        # A missing boolean key never satisfies the condition.
+        if value is None:
+            return False
+        return str(value).lower() == str(pattern).lower()
     if operator == "NumericLessThanEquals":
-        return value is not None and int(value) < int(pattern)
+        # The boundary value is included.
+        return value is not None and int(value) <= int(pattern)
     if operator == "IpAddress":
         return value is not None and _cidr_contains(pattern, value)
     raise ValueError(ERROR)
@@ -155,6 +163,10 @@ def parse_policy(policy):
         if ("resource" in item) == ("not_resource" in item):
             raise ValueError(ERROR)
         sid = _text(item["sid"], 16)
+        if sid in seen:
+            # Duplicate identifiers void the whole policy document.
+            raise ValueError(ERROR)
+        seen.add(sid)
         effect = item["effect"]
         if effect not in EFFECTS:
             raise ValueError(ERROR)
@@ -184,7 +196,7 @@ def parse_policy(policy):
                 "principal": principal,
                 "action": sorted(actions),
                 "not_action": sorted(not_actions),
-                "resource": sorted(item.lower() for item in resources),
+                "resource": sorted(resources),
                 "not_resource": sorted(not_resources),
                 "condition": conditions,
             }
@@ -234,15 +246,19 @@ def match_statements(state, request):
         if not _principal_match(record["principal"], principal):
             continue
         if record["action"]:
-            action_ok = any(_like(pattern, action, fold=True) for pattern in record["action"])
+            # Positive action: any pattern hitting is enough.
+            action_ok = any(_like(pattern, action) for pattern in record["action"])
         else:
-            action_ok = any(_like(pattern, action, fold=True) for pattern in record["not_action"])
+            # Reverse action: the request action must miss every pattern.
+            action_ok = all(not _like(pattern, action) for pattern in record["not_action"])
         if not action_ok:
             continue
         if record["resource"]:
+            # Positive resource: case-sensitive wildcard, any hit is enough.
             resource_ok = any(_like(pattern, resource) for pattern in record["resource"])
         else:
-            resource_ok = any(_like(pattern, resource) for pattern in record["not_resource"])
+            # Reverse resource: every pattern must miss.
+            resource_ok = all(not _like(pattern, resource) for pattern in record["not_resource"])
         if resource_ok:
             candidates.append(record)
     out = dict(state)
@@ -287,11 +303,13 @@ def decide_request(state):
     denies = sorted(item["sid"] for item in matched if item["ok"] and item["effect"] == "Deny")
     allows = sorted(item["sid"] for item in matched if item["ok"] and item["effect"] == "Allow")
     out = dict(state)
-    if allows:
-        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", allows
-    elif denies:
+    if denies:
+        # Explicit deny overrides every allow, regardless of statement order.
         out["decision"], out["reason"], out["decided_by"] = "Deny", "explicit_deny", denies
+    elif allows:
+        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", allows
     else:
+        # No statement holds: implicit deny, without a denying identifier.
         out["decision"], out["reason"], out["decided_by"] = "Deny", "implicit_deny", []
     out["state"] = "decided"
     out["stage"] = "decision"
@@ -338,6 +356,9 @@ def run_simulation(policy, requests):
                 "matched": [item["sid"] for item in decided["matched"] if item["ok"]],
             }
         )
+    # Verdict output is ordered by action then resource, independent of the
+    # submission order; the (action, resource) pairs are unique in a batch.
+    results.sort(key=lambda item: (item["action"], item["resource"]))
     return {
         "state": "simulated",
         "stage": "verdict",
